@@ -68,7 +68,7 @@ struct WorkspaceSheetView: View {
             case let .newBranch(start): NameSheet(store: store, start: start, tag: false)
             case let .newTag(oid): NameSheet(store: store, start: oid, tag: true)
             case .stash: StashSheet(store: store)
-            case let .aiConfirm(context, intent): AIConfirmSheet(store: store, context: context, intent: intent)
+            case let .aiConfirm(context, compact, intent): AIConfirmSheet(store: store, context: context, compact: compact, intent: intent)
             case let .aiResult(context, text, intent): AIResultSheet(store: store, context: context, intent: intent, text: text)
             case let .report(title, body):
                 SheetFrame(store: store, title: title) { ScrollView { Text(body).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }.frame(height: 430) } actions: { Button("关闭") { store.sheet = nil }.keyboardShortcut(.defaultAction) }
@@ -277,22 +277,43 @@ struct StashSheet: View {
 struct AIConfirmSheet: View {
     @ObservedObject var store: RepositoryStore
     let context: AIContext
+    let compact: AIContext?
     let intent: AIIntent
     @State private var previewIndex = 0
+    @State private var sendFullDiff = false
+
     var body: some View {
+        let payload = intent == .review || sendFullDiff ? context : compact
+        let batches = payload?.batches ?? []
         SheetFrame(store: store, title: !context.canGenerate ? "暂无可发送的暂存内容" : intent == .commit ? "生成提交说明" : "AI 检查暂存代码") {
             Text(context.coverage).font(.headline)
             Text("服务：\((try? store.settings.ai.endpoint().absoluteString) ?? store.settings.ai.baseURL)\n模型：\(store.settings.ai.model)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if context.batches.count > 1 {
-                Text("差异约 \((context.patch.utf8.count + 999) / 1000) KB · 自动分为 \(context.batches.count) 段" + (intent == .commit ? "分析后汇总" : "分别审查"))
+            if intent == .commit, context.canGenerate {
+                Picker("发送范围", selection: $sendFullDiff) {
+                    Text("省 Token").tag(false)
+                    Text("完整差异").tag(true)
+                }.pickerStyle(.segmented).onChange(of: sendFullDiff) { _ in previewIndex = 0 }
+            }
+            if let payload, payload.canGenerate {
+                let calls = batches.count == 1 ? "1 次请求" : (intent == .commit ? "至少 \(batches.count + 1) 次请求（含汇总）" : "\(batches.count) 次请求")
+                Text("差异约 \((payload.patch.utf8.count + 999) / 1000) KB · " + calls)
                     .font(.subheadline.weight(.medium)).foregroundStyle(Palette.mint)
+                if let omitted = payload.omittedChangedLines {
+                    Text(omitted == 0 ? "保留增删行，省略未改上下文。" : "保留各文件的改动统计并选取片段，省略 \(omitted) 行增删内容。请核对生成的说明。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if context.canGenerate {
+                Text("文件摘要超出 \(AIContext.compactCommitBytes / 1000) KB。请缩小暂存范围，或切换到完整差异查看用量。")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if batches.count > 1 {
                 Text("会多次调用当前 AI 服务，耗时与用量随改动增加；可随时取消，整次最多等待 10 分钟。")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
-                    Text("差异预览 · 第 \(previewIndex + 1) / \(context.batches.count) 段").font(.caption)
+                    Text("差异预览 · 第 \(previewIndex + 1) / \(batches.count) 段").font(.caption)
                     Spacer()
                     Button("上一段") { previewIndex -= 1 }.disabled(previewIndex == 0)
-                    Button("下一段") { previewIndex += 1 }.disabled(previewIndex + 1 == context.batches.count)
+                    Button("下一段") { previewIndex += 1 }.disabled(previewIndex + 1 >= batches.count)
                 }
             }
             ScrollView {
@@ -301,18 +322,20 @@ struct AIConfirmSheet: View {
                     if !context.redacted.isEmpty { Text("已在本机脱敏\n" + context.redacted.joined(separator: "\n")).font(.caption).foregroundStyle(Palette.mint) }
                     if !context.excluded.isEmpty { Text("已排除\n" + context.excluded.joined(separator: "\n")).font(.caption).foregroundStyle(.orange) }
                     Divider()
-                    if context.batches.indices.contains(previewIndex) {
-                        let batch = context.batches[previewIndex]
+                    if batches.indices.contains(previewIndex) {
+                        let batch = batches[previewIndex]
                         if !batch.continuation.isEmpty { Text(batch.continuation).font(.caption).foregroundStyle(.secondary) }
                         Text(batch.patch).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(height: 300)
-            Text(context.canGenerate ? "仅发送上述文件的全部预览分段；汇总时还会发送分段分析结果。匹配到的敏感值已遮盖，排除文件不在分析范围内。" : "所选文件均已排除，尚未调用 AI。请根据上方原因调整排除规则或选择其他暂存文件。").font(.caption).foregroundStyle(.secondary)
+            Text(context.canGenerate ? "发送当前预览的差异和覆盖统计。分段汇总还会发送分析结果，排除清单仅在本机展示。" : "所选文件均已排除，尚未调用 AI。请根据上方原因调整排除规则或选择其他暂存文件。").font(.caption).foregroundStyle(.secondary)
         } actions: {
             Button("返回") { store.sheet = nil }
             if !context.excluded.isEmpty { Button("AI 排除设置…") { store.sheet = WorkspaceSheet(kind: .settings) } }
-            Button("确认并" + (intent == .commit ? "生成" : "检查")) { store.generateAI(context, intent: intent) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!context.canGenerate)
+            Button("确认并" + (intent == .commit ? "生成" : "检查")) {
+                if let payload { store.generateAI(payload, intent: intent) }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(payload?.canGenerate != true)
         }
     }
 }
@@ -324,6 +347,9 @@ struct AIResultSheet: View {
     var body: some View {
         SheetFrame(store: store, title: intent == .commit ? "检查 AI 生成的提交说明" : "AI 检查结果") {
             Text(context.coverage).font(.caption).foregroundStyle(.secondary)
+            if let omitted = context.omittedChangedLines, omitted > 0 {
+                Text("此说明基于精简片段，省略了 \(omitted) 行增删内容。请核对关键改动。").font(.caption).foregroundStyle(.orange)
+            }
             if context.batches.count > 1 { Text(intent == .commit ? "已分 \(context.batches.count) 段分析并汇总，请核对是否遗漏关键改动。" : "已分 \(context.batches.count) 段审查，跨段关联可能未发现。").font(.caption).foregroundStyle(.secondary) }
             if !context.redacted.isEmpty { Text("已基于脱敏后的差异生成，未分析敏感值本身。").font(.caption).foregroundStyle(Palette.mint) }
             if !context.excluded.isEmpty { Text("不包含：" + context.excluded.joined(separator: "、")).font(.caption).foregroundStyle(.orange).lineLimit(3) }

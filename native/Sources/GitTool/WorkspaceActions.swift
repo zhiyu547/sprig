@@ -22,7 +22,7 @@ enum SheetKind {
     case newBranch(String?)
     case newTag(String)
     case stash
-    case aiConfirm(AIContext, AIIntent)
+    case aiConfirm(AIContext, compact: AIContext?, intent: AIIntent)
     case aiResult(AIContext, String, AIIntent)
     case report(String, String)
 }
@@ -324,8 +324,11 @@ extension RepositoryStore {
         error = nil; notice = nil
         busy = true; busyTitle = "准备 AI 读取范围"
         Task {
-            do { let context = try await repository.aiContext(configuration: settings.ai); sheet = WorkspaceSheet(kind: .aiConfirm(context, intent)) }
-            catch { self.error = error.localizedDescription }
+            do {
+                let context = try await repository.aiContext(configuration: settings.ai)
+                let compact = intent == .commit ? await Task.detached { context.compactForCommit() }.value : nil
+                sheet = WorkspaceSheet(kind: .aiConfirm(context, compact: compact, intent: intent))
+            } catch { self.error = error.localizedDescription }
             busy = false; busyTitle = ""
         }
     }

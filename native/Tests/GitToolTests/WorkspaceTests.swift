@@ -89,4 +89,34 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNotEqual(store.aiRequestID, oldID); XCTAssertEqual(store.commitMessage, "existing draft")
         XCTAssertNil(store.sheet)
     }
+    @MainActor func testAIPreparationOffersCompactCommitPreviewAndFullReview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sprig-ai-preview-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = RepositoryStore()
+        defer { store.stop(); try? FileManager.default.removeItem(at: root) }
+        let initial = try await CommandRunner().run(["init", "-b", "main"], at: root)
+        XCTAssertEqual(initial.code, 0, initial.error)
+        try Data(String(repeating: "text for a large staged change\n", count: 3000).utf8).write(to: root.appendingPathComponent("module.txt"))
+        let repo = try await GitRepository.open(root)
+        try await repo.checked(["add", "--", "module.txt"])
+        store.repository = repo
+        var config = AIConfiguration(); config.baseURL = "https://fixture.invalid/v1"; config.model = "fixture"
+        store.settings.ai = config
+
+        for intent in [AIIntent.commit, .review] {
+            store.sheet = nil
+            store.prepareAI(intent)
+            let deadline = Date().addingTimeInterval(4)
+            while store.busy && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+            guard case let .aiConfirm(full, compact, actualIntent)? = store.sheet?.kind else {
+                return XCTFail(store.error ?? "Expected an AI input confirmation")
+            }
+            XCTAssertEqual(actualIntent, intent)
+            XCTAssertGreaterThan(full.patch.utf8.count, AIContext.compactCommitBytes)
+            if intent == .commit {
+                XCTAssertEqual(compact?.batches.count, 1)
+                XCTAssertGreaterThan(compact?.omittedChangedLines ?? 0, 0)
+            } else { XCTAssertNil(compact) }
+        }
+    }
 }

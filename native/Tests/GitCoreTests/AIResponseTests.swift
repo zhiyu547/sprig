@@ -5,6 +5,24 @@ import XCTest
 @testable import GitCore
 
 final class AIResponseTests: XCTestCase {
+    func testMiMoCommitTurnsOffThinkingOnlyOnOfficialEndpoints() throws {
+        let context = AIContext(stamp: .init(head: "test", branch: "refs/heads/main", indexHash: "test"),
+                                included: ["demo.txt"], excluded: [], patch: "+new title", whitespaceResult: "未执行测试")
+        for (host, model, intent, disabled) in [
+            ("api.xiaomimimo.com", "mimo-v2.6-flash", AIIntent.commit, true),
+            ("token-plan-cn.xiaomimimo.com", "mimo-v2.6-flash", .commit, true),
+            ("token-plan-sgp.xiaomimimo.com", "mimo-v2.6-flash", .commit, true),
+            ("api.xiaomimimo.com", "mimo-v2.6-flash", .review, false),
+            ("api.xiaomimimo.com", "unknown-model", .commit, false),
+            ("api.xiaomimimo.com.proxy.invalid", "mimo-v2.6-flash", .commit, false),
+        ] {
+            var config = AIConfiguration(); config.baseURL = "https://\(host)/v1"; config.model = model
+            let request = try AIClient().request(context: context, configuration: config, key: "", intent: intent)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(payload["thinking"] as? [String: String], disabled ? ["type": "disabled"] : nil, "\(host) / \(model) / \(intent)")
+        }
+    }
+
     private func response(content: Any = NSNull(), reason: String = "stop", extra: [String: Any] = [:]) throws -> Data {
         let message = ["content": content].merging(extra) { _, new in new }
         return try JSONSerialization.data(withJSONObject: [

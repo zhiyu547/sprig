@@ -210,6 +210,33 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(context.included, ["config.txt", "service.txt"]); XCTAssertEqual(context.excluded.count, 1); XCTAssertEqual(context.redacted.count, 1); XCTAssertFalse(context.patch.contains("longtestsecret"))
         XCTAssertTrue(context.patch.contains("+staged change")); XCTAssertFalse(context.patch.contains("working change")); XCTAssertFalse(context.patch.contains("supersecret")); XCTAssertFalse(context.whitespaceResult.contains("supersecret")); XCTAssertTrue(context.whitespaceResult.contains("发现空白"))
     }
+
+    func testCompactCommitKeepsSmallChangesAndRedactsBeforeRemovingContext() async throws {
+        try write("service.txt", "keep-context-marker\nlimit = 1\npassword: \"synthetic-old-credential\"\n")
+        try write("settings.yml", "password: |\n  synthetic-old-line\n")
+        try git(["add", "."]); try git(["commit", "-m", "base"])
+        try write("service.txt", "keep-context-marker\nlimit = 2\npassword: \"synthetic-new-credential\"\n")
+        try write("settings.yml", "password: |\n  synthetic-private-continuation\n")
+        try git(["add", "."])
+        try write("service.txt", "working-only-content\n")
+
+        let repo = try await GitRepository.open(root)
+        let full = try await repo.aiContext(configuration: .init())
+        let compact = try XCTUnwrap(full.compactForCommit())
+        XCTAssertEqual(compact.omittedChangedLines, 0)
+        XCTAssertEqual(compact.included, ["service.txt"])
+        XCTAssertTrue(compact.excluded.contains { $0.contains("settings.yml") })
+        XCTAssertTrue(compact.patch.contains("-limit = 1") && compact.patch.contains("+limit = 2"))
+        XCTAssertTrue(compact.patch.contains("password: [REDACTED]"))
+        for marker in ["keep-context-marker", "synthetic-", "working-only-content"] {
+            XCTAssertFalse(compact.patch.contains(marker))
+        }
+        var config = AIConfiguration(); config.baseURL = "https://fixture.invalid/v1"; config.model = "fixture"
+        let review = try AIClient().request(context: full, configuration: config, key: "", intent: .review)
+        let reviewBody = String(decoding: try XCTUnwrap(review.httpBody), as: UTF8.self)
+        XCTAssertTrue(reviewBody.contains("keep-context-marker"))
+        XCTAssertFalse(reviewBody.contains("synthetic-"))
+    }
 }
 
 final class MockAIProtocol: URLProtocol {

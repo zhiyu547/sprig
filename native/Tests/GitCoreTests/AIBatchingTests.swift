@@ -120,6 +120,23 @@ final class AIBatchingTests: XCTestCase {
         XCTAssertTrue(titles.contains("AI 正在分析 2/\(context.batches.count) 段"))
         XCTAssertEqual(titles.last, "AI 正在汇总提交说明")
     }
+    func testBatchRequestsDoNotRepeatPrivateFileListsAndBranchNames() async throws {
+        let original = context()
+        let context = AIContext(stamp: .init(head: "fixture", branch: "refs/heads/local-branch-marker", indexHash: "stamp"),
+                                included: original.included + ["other-file-listed-only.txt"], excluded: ["local-excluded-marker.env"],
+                                patch: original.patch, whitespaceResult: "未执行测试", redacted: ["local-redacted-marker.txt"])
+        let recorder = BatchHTTPRecorder()
+        try await withTransport(recorder) { session, config in
+            _ = try await AIClient().generate(context: context, configuration: config, key: "", intent: .commit, session: session)
+        }
+        XCTAssertGreaterThan(recorder.requests.count, 1)
+        for request in recorder.requests {
+            let user = try XCTUnwrap(request["user"])
+            for marker in ["local-branch-marker", "other-file-listed-only.txt", "local-excluded-marker.env", "local-redacted-marker.txt"] {
+                XCTAssertFalse(user.contains(marker), "Duplicated local metadata must not be sent: \(marker)")
+            }
+        }
+    }
     func testVerboseIntermediateResultsAreBoundedAndKeepEveryBatchInSynthesis() async throws {
         let context = context(bytes: 1_350_000), recorder = BatchHTTPRecorder(); recorder.verbose = true
         try await withTransport(recorder) { session, config in
@@ -179,12 +196,43 @@ final class AIBatchingTests: XCTestCase {
             XCTAssertTrue(recorder.requests.allSatisfy { $0["thinking"] == (intent == .commit ? "off" : "default") })
         }
     }
-    func testDeepSeekCommitAcrossFortyFiveFilesFinishesAllFourBatchesAndSynthesis() async throws {
+    private func fortyFiveFiles() -> AIContext {
         let files = (1...45).map { "module\($0).swift" }
         let patch = files.map { path in
             "diff --git a/\(path) b/\(path)\n--- a/\(path)\n+++ b/\(path)\n@@ -0,0 +1,368 @@\n" + String(repeating: "+// synthetic change\n", count: 368)
         }.joined()
-        let context = AIContext(stamp: context().stamp, included: files, excluded: [], patch: patch, whitespaceResult: "未执行测试")
+        return AIContext(stamp: context().stamp, included: files, excluded: [], patch: patch, whitespaceResult: "未执行测试")
+    }
+    func testCompactCommitKeepsAllFileSummariesWithinOneRequest() async throws {
+        let full = fortyFiveFiles(), compact = try XCTUnwrap(full.compactForCommit())
+        XCTAssertEqual(compact.stamp, full.stamp)
+        XCTAssertEqual(compact.included, full.included)
+        XCTAssertLessThanOrEqual(compact.patch.utf8.count, AIContext.compactCommitBytes)
+        let samples = compact.patch.components(separatedBy: "diff --git ").dropFirst()
+        XCTAssertEqual(samples.count, 45)
+        XCTAssertTrue(samples.allSatisfy { $0.contains("改动行 +368 -0") && $0.contains("+// synthetic change") })
+        let sentLines = compact.patch.components(separatedBy: "\n").filter { $0.hasPrefix("+") }.count
+        XCTAssertEqual(compact.omittedChangedLines, 45 * 368 - sentLines)
+
+        let fullRecorder = BatchHTTPRecorder(), compactRecorder = BatchHTTPRecorder()
+        for (context, recorder) in [(full, fullRecorder), (compact, compactRecorder)] {
+            try await withTransport(recorder) { session, config in
+                _ = try await AIClient().generate(context: context, configuration: config, key: "", intent: .commit, session: session)
+            }
+        }
+        let request = try XCTUnwrap(compactRecorder.requests.first)
+        XCTAssertTrue(request["user"]?.contains("<staged_diff>\n" + compact.patch + "\n</staged_diff>") == true)
+        XCTAssertEqual(fullRecorder.requests.count, 5)
+        XCTAssertEqual(compactRecorder.requests.count, 1)
+        func inputBytes(_ recorder: BatchHTTPRecorder) -> Int {
+            recorder.requests.reduce(0) { $0 + ($1["system"]?.utf8.count ?? 0) + ($1["user"]?.utf8.count ?? 0) }
+        }
+        let fullBytes = inputBytes(fullRecorder), compactBytes = inputBytes(compactRecorder)
+        XCTAssertLessThan(compactBytes * 10, fullBytes)
+        print("45-file input comparison: \(fullBytes) -> \(compactBytes) message bytes, 5 -> 1 requests")
+    }
+    func testDeepSeekCommitAcrossFortyFiveFilesFinishesAllFourBatchesAndSynthesis() async throws {
+        let context = fortyFiveFiles(), patch = context.patch
         XCTAssertEqual(context.included.count, 45)
         XCTAssertEqual(context.batches.count, 4)
         XCTAssertTrue((350_000...360_000).contains(patch.utf8.count))
