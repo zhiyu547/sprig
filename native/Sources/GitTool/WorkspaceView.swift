@@ -134,7 +134,7 @@ struct WorkspaceView: View {
 struct ChangeSidebar: View {
     @ObservedObject var store: RepositoryStore
     var body: some View {
-        CommitSplitView {
+        VerticalSplitView(layout: .commit) {
             VStack(spacing: 0) {
                 toolbar
                 HStack(spacing: 8) {
@@ -159,7 +159,7 @@ struct ChangeSidebar: View {
                     }.padding(.horizontal, 8).padding(.bottom, 10)
                 }.frame(maxHeight: .infinity)
             }.background(Palette.sidebar)
-        } editor: {
+        } bottom: {
             CommitEditor(store: store)
         }.background(Palette.sidebar)
     }
@@ -419,17 +419,26 @@ struct HistorySidebar: View {
 struct HistoryDetails: View {
     @ObservedObject var store: RepositoryStore
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Group {
             if let commit = store.selectedCommit {
-                HStack { Text(commit.subject).font(.system(size: 17, weight: .semibold)).lineLimit(2); Spacer(); Button { copyText(commit.oid) } label: { Image(systemName: "doc.on.doc") }.help("复制提交哈希") }
-                Text("\(commit.oid.prefix(12))  ·  \(commit.author)  ·  \(commit.date.prefix(19))").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
-                if !commit.body.isEmpty { ScrollView { Text(commit.body).font(.system(size: 12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 90) }
-                HStack {
-                    Picker("提交中的文件", selection: Binding(get: { store.selectedHistoryFile?.path ?? "" }, set: { path in if let file = store.historyFiles.first(where: { $0.path == path }) { store.selectHistoryFile(file) } })) { ForEach(store.historyFiles) { Text($0.status + "  " + visiblePath($0.path)).tag($0.path) } }.labelsHidden()
-                    Picker("历史差异视图", selection: $store.split) { Text("并排").tag(true); Text("统一").tag(false) }.labelsHidden().frame(width: 72)
+                VerticalSplitView(layout: .history) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack { Text(commit.subject).font(.system(size: 17, weight: .semibold)).lineLimit(2); Spacer(); Button { copyText(commit.oid) } label: { Image(systemName: "doc.on.doc") }.help("复制提交哈希") }
+                        Text("\(commit.oid.prefix(12))  ·  \(commit.author)  ·  \(commit.date.prefix(19))").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                        if !commit.body.isEmpty {
+                            ScrollView { Text(commit.body).font(.system(size: 12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                        }
+                    }.padding(.bottom, 5).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } bottom: {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Picker("提交中的文件", selection: Binding(get: { store.selectedHistoryFile?.path ?? "" }, set: { path in if let file = store.historyFiles.first(where: { $0.path == path }) { store.selectHistoryFile(file) } })) { ForEach(store.historyFiles) { Text($0.status + "  " + visiblePath($0.path)).tag($0.path) } }.labelsHidden()
+                            Picker("历史差异视图", selection: $store.split) { Text("并排").tag(true); Text("统一").tag(false) }.labelsHidden().frame(width: 72)
+                        }
+                        if commit.parents.count > 1 { Text("合并提交：显示与第一个父提交的差异").font(.system(size: 10)).foregroundStyle(.secondary) }
+                        DocumentPane(document: store.historyDocument, identity: commit.oid + (store.selectedHistoryFile?.path ?? ""), leftLabel: commit.parents.first.map { String($0.prefix(7)) } ?? "空树", rightLabel: String(commit.oid.prefix(7)), split: $store.split)
+                    }.padding(.top, 6)
                 }
-                if commit.parents.count > 1 { Text("合并提交：显示与第一个父提交的差异").font(.system(size: 10)).foregroundStyle(.secondary) }
-                DocumentPane(document: store.historyDocument, identity: commit.oid + (store.selectedHistoryFile?.path ?? ""), leftLabel: commit.parents.first.map { String($0.prefix(7)) } ?? "空树", rightLabel: String(commit.oid.prefix(7)), split: $store.split)
             } else { Text("选择一条提交查看说明和文件差异").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }.padding(16).background(Palette.code)
     }

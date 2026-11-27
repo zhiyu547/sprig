@@ -55,30 +55,83 @@ final class WorkspaceTests: XCTestCase {
         let suite = "Sprig.CommitSplitTests." + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { preferences.removePersistentDomain(forName: suite) }
-        typealias Split = CommitWorkspaceSplitView<Text, Text>
-        let split = Split(files: Text("Files"), editor: Text("Draft"), preferences: preferences)
+        typealias Split = VerticalWorkspaceSplitView<Text, Text>
+        let key = VerticalSplitLayout.commit.preferenceKey
+        let split = Split(top: Text("Files"), bottom: Text("Draft"), layout: .commit, preferences: preferences)
         split.setFrameSize(NSSize(width: 340, height: 700))
-        XCTAssertEqual(split.editor.frame.height, 320, accuracy: 0.5)
+        XCTAssertEqual(split.bottom.frame.height, 320, accuracy: 0.5)
 
         // AppKit applies the same divider movement for a drag; bottom height is saved.
         split.setPosition(700 - split.dividerThickness - 390, ofDividerAt: 0)
-        XCTAssertEqual(split.editor.frame.height, 390, accuracy: 0.5)
-        XCTAssertEqual(preferences.double(forKey: Split.preferenceKey), 390, accuracy: 0.5)
+        XCTAssertEqual(split.bottom.frame.height, 390, accuracy: 0.5)
+        XCTAssertEqual(preferences.double(forKey: key), 390, accuracy: 0.5)
 
         split.setFrameSize(NSSize(width: 280, height: 500))
-        XCTAssertGreaterThanOrEqual(split.files.frame.height, 200)
-        XCTAssertGreaterThanOrEqual(split.editor.frame.height, 260)
-        XCTAssertEqual(split.files.frame.height + split.editor.frame.height + split.dividerThickness, 500, accuracy: 0.5)
-        XCTAssertEqual(preferences.double(forKey: Split.preferenceKey), 390, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(split.top.frame.height, 200)
+        XCTAssertGreaterThanOrEqual(split.bottom.frame.height, 260)
+        XCTAssertEqual(split.top.frame.height + split.bottom.frame.height + split.dividerThickness, 500, accuracy: 0.5)
+        XCTAssertEqual(preferences.double(forKey: key), 390, accuracy: 0.5)
         split.setFrameSize(NSSize(width: 340, height: 700))
-        XCTAssertEqual(split.editor.frame.height, 390, accuracy: 0.5)
+        XCTAssertEqual(split.bottom.frame.height, 390, accuracy: 0.5)
 
-        let reopened = Split(files: Text("Files"), editor: Text("Draft"), preferences: preferences)
+        let reopened = Split(top: Text("Files"), bottom: Text("Draft"), layout: .commit, preferences: preferences)
         reopened.setFrameSize(NSSize(width: 340, height: 700))
-        XCTAssertEqual(reopened.editor.frame.height, 390, accuracy: 0.5)
-        reopened.resetEditorHeight()
-        XCTAssertEqual(reopened.editor.frame.height, 320, accuracy: 0.5)
-        XCTAssertEqual(preferences.double(forKey: Split.preferenceKey), 320, accuracy: 0.5)
+        XCTAssertEqual(reopened.bottom.frame.height, 390, accuracy: 0.5)
+        reopened.resetHeight()
+        XCTAssertEqual(reopened.bottom.frame.height, 320, accuracy: 0.5)
+        XCTAssertEqual(preferences.double(forKey: key), 320, accuracy: 0.5)
+    }
+
+    @MainActor func testHistoryMessageHeightPersistsWithoutUsingCommitPanelPreference() throws {
+        _ = NSApplication.shared
+        let suite = "Sprig.HistorySplitTests.\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let layout = VerticalSplitLayout.history
+        let commitKey = VerticalSplitLayout.commit.preferenceKey
+        preferences.set(387, forKey: commitKey)
+        let split = VerticalWorkspaceSplitView(top: Text("Message"), bottom: Text("Diff"), layout: layout, preferences: preferences)
+        let size = NSSize(width: 800, height: 600)
+        split.setFrameSize(size)
+        XCTAssertEqual(split.top.frame.height, layout.defaultHeight, accuracy: 0.5)
+
+        split.setPosition(310, ofDividerAt: 0)
+        XCTAssertEqual(preferences.double(forKey: layout.preferenceKey), 310, accuracy: 0.5)
+        split.setFrameSize(NSSize(width: 700, height: 330))
+        XCTAssertGreaterThanOrEqual(split.bottom.frame.height, layout.minimumBottomHeight)
+        XCTAssertEqual(preferences.double(forKey: layout.preferenceKey), 310, accuracy: 0.5)
+        split.setFrameSize(size)
+        XCTAssertEqual(split.top.frame.height, 310, accuracy: 0.5)
+
+        let reopened = VerticalWorkspaceSplitView(top: Text("Other message"), bottom: Text("Diff"), layout: layout, preferences: preferences)
+        reopened.setFrameSize(size)
+        XCTAssertEqual(reopened.top.frame.height, 310, accuracy: 0.5)
+        reopened.resetHeight()
+        XCTAssertEqual(reopened.top.frame.height, layout.defaultHeight, accuracy: 0.5)
+        XCTAssertEqual(preferences.double(forKey: commitKey), 387, accuracy: 0.5)
+    }
+    @MainActor func testHistoryDetailsHasADividerForLongCommitMessages() async throws {
+        _ = NSApplication.shared
+        let store = RepositoryStore()
+        store.selectedCommit = GitCommit(oid: "0123456789abcdef", parents: ["023456789abcdef"], author: "Author",
+                                         date: "2026-11-24T10:00:00", subject: "Long commit",
+                                         body: String(repeating: "Detailed commit body.\n", count: 80), decorations: "")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let content = NSHostingView(rootView: HistoryDetails(store: store))
+        content.sizingOptions = []
+        window.contentView = content
+        defer { window.close(); store.stop() }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        content.layoutSubtreeIfNeeded()
+
+        func findDivider(_ view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView, !split.isVertical { return split }
+            return view.subviews.lazy.compactMap { findDivider($0) }.first
+        }
+        let split = try XCTUnwrap(findDivider(content))
+        XCTAssertEqual(split.subviews.count, 2)
+        XCTAssertGreaterThan(split.maxPossiblePositionOfDivider(at: 0), split.minPossiblePositionOfDivider(at: 0))
     }
     @MainActor func testCancelRestoresControlsAndPreservesDraftImmediately() {
         let store = RepositoryStore(); store.commitMessage = "existing draft"
