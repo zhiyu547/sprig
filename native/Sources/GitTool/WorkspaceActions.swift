@@ -23,7 +23,7 @@ enum SheetKind {
     case newTag(String)
     case stash
     case aiConfirm(AIContext, compact: AIContext?, intent: AIIntent)
-    case aiResult(AIContext, String, AIIntent)
+    case aiResult(AIContext, AIResult, AIIntent)
     case report(String, String)
 }
 struct OperationLog: Identifiable { let id = UUID(); let date = Date(); let title: String; let output: String; let failed: Bool }
@@ -348,7 +348,7 @@ extension RepositoryStore {
                 let key = try await KeychainStore.read(profile: profile, endpoint: endpoint)
                 try Task.checkCancellation()
                 guard requestID == aiRequestID else { return }
-                let result = try await AIClient().generate(context: context, configuration: configuration, key: key, intent: intent) { [self] title in
+                let result = try await AIClient().generateWithUsage(context: context, configuration: configuration, key: key, intent: intent) { [self] title in
                     await MainActor.run {
                         guard requestID == self.aiRequestID else { return }
                         self.busyTitle = title + " · 单次最多等待 90 秒"

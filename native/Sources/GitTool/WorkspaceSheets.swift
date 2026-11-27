@@ -69,7 +69,7 @@ struct WorkspaceSheetView: View {
             case let .newTag(oid): NameSheet(store: store, start: oid, tag: true)
             case .stash: StashSheet(store: store)
             case let .aiConfirm(context, compact, intent): AIConfirmSheet(store: store, settings: store.settings, context: context, compact: compact, intent: intent)
-            case let .aiResult(context, text, intent): AIResultSheet(store: store, context: context, intent: intent, text: text)
+            case let .aiResult(context, result, intent): AIResultSheet(store: store, context: context, intent: intent, result: result)
             case let .report(title, body):
                 SheetFrame(store: store, title: title) { ScrollView { Text(body).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }.frame(height: 430) } actions: { Button("关闭") { store.sheet = nil }.keyboardShortcut(.defaultAction) }
             }
@@ -402,10 +402,36 @@ struct AIResultSheet: View {
     @ObservedObject var store: RepositoryStore
     let context: AIContext
     let intent: AIIntent
-    @State var text: String
+    let result: AIResult
+    @State private var text: String
+    @State private var showUsage = false
+
+    init(store: RepositoryStore, context: AIContext, intent: AIIntent, result: AIResult) {
+        self.store = store; self.context = context; self.intent = intent; self.result = result
+        _text = State(initialValue: result.text)
+    }
+
     var body: some View {
         SheetFrame(store: store, title: intent == .commit ? "检查 AI 生成的提交说明" : "AI 检查结果") {
             Text(context.coverage).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("Token 用量 · " + usageLine(result.totalUsage))
+                    .help("输入 Token 数包含缓存命中的部分。")
+                if result.requests.count > 1 {
+                    Spacer()
+                    Button("逐次用量（\(result.requests.count)）") { showUsage.toggle() }
+                        .controlSize(.small)
+                        .popover(isPresented: $showUsage) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(result.requests.indices, id: \.self) { index in
+                                        Text("第 \(index + 1) 次 · " + usageLine(result.requests[index]))
+                                    }
+                                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            }.frame(width: 400, height: min(216, CGFloat(result.requests.count) * 26 + 24))
+                        }
+                }
+            }.font(.caption).foregroundStyle(.secondary)
             if let omitted = context.omittedChangedLines, omitted > 0 {
                 Text("此说明基于精简片段，省略了 \(omitted) 行增删内容。请核对关键改动。").font(.caption).foregroundStyle(.orange)
             }
@@ -419,5 +445,9 @@ struct AIResultSheet: View {
             Button("关闭") { store.sheet = nil }
             if intent == .commit { Button("使用此说明") { store.useAIDraft(text, context: context) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
         }
+    }
+
+    private func usageLine(_ usage: AIUsage) -> String {
+        "输入 \(usage.inputTokens?.formatted() ?? "未知") · 缓存命中 \(usage.cachedTokens?.formatted() ?? "未知") · 输出 \(usage.outputTokens?.formatted() ?? "未知")"
     }
 }

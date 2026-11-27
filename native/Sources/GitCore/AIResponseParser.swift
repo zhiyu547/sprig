@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: LicenseRef-Sprig-NC-SA-1.0
 
 import Foundation
+import CoreFoundation
 
 /// Only final answer text can become a draft. Diagnostics contain status and
 /// token counts, never provider error bodies, refusal text or reasoning content.
 enum AIResponseParser {
-    static func parse(_ data: Data) throws -> String {
+    static func parse(_ data: Data) throws -> (text: String, usage: AIUsage) {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw GitError.message("AI 接口返回的响应格式不是 JSON；请使用非流式 Chat Completions 接口。")
         }
@@ -19,12 +20,16 @@ enum AIResponseParser {
         let message = choice["message"] as? [String: Any] ?? [:]
         let reason = choice["finish_reason"] as? String
         let usage = object["usage"] as? [String: Any] ?? [:]
-        let reasoningTokens = (usage["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"] as? Int
+        let promptDetails = usage["prompt_tokens_details"] as? [String: Any]
+        let tokens = AIUsage(inputTokens: tokenCount(usage["prompt_tokens"]),
+                             cachedTokens: tokenCount(promptDetails?["cached_tokens"]) ?? tokenCount(usage["prompt_cache_hit_tokens"]),
+                             outputTokens: tokenCount(usage["completion_tokens"]))
+        let reasoningTokens = tokenCount((usage["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"])
         let hasReasoning = !(message["reasoning_content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (reasoningTokens ?? 0) > 0
         var diagnostic: [String] = []
         if let reason, ["stop", "length", "content_filter", "tool_calls", "function_call"].contains(reason) { diagnostic.append("结束原因：" + reason) }
-        if let tokens = usage["completion_tokens"] as? Int, tokens >= 0 { diagnostic.append("输出 Token：\(tokens)") }
-        if let tokens = reasoningTokens, tokens >= 0 { diagnostic.append("思考 Token：\(tokens)") }
+        if let output = tokens.outputTokens { diagnostic.append("输出 Token：\(output)") }
+        if let reasoningTokens { diagnostic.append("思考 Token：\(reasoningTokens)") }
         func failure(_ explanation: String) -> GitError {
             .message(explanation + (diagnostic.isEmpty ? "" : "\n" + diagnostic.joined(separator: "；")))
         }
@@ -71,6 +76,12 @@ enum AIResponseParser {
                           : "AI 服务返回成功，但最终正文为空；请重试或查看服务端调用记录，原草稿已保留。")
         }
         guard text.utf8.count <= 100_000, !text.contains("\0") else { throw failure("AI 返回内容过长或包含不支持的字符。") }
-        return text
+        return (text, tokens)
+    }
+
+    private static func tokenCount(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let count = number as? Int, count >= 0 else { return nil }
+        return count
     }
 }

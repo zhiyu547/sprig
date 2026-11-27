@@ -13,6 +13,7 @@ private final class BatchHTTPRecorder: @unchecked Sendable {
     var emptyReasoningAt: Int?
     var waitAt: Int?
     var verbose = false
+    var usage: [[String: Any]] = []
     var requests: [[String: String]] { lock.lock(); defer { lock.unlock() }; return messages }
 
     func reply(_ request: URLRequest) -> (Int, Data)? {
@@ -49,7 +50,9 @@ private final class BatchHTTPRecorder: @unchecked Sendable {
             let facts = regex.matches(in: user, range: NSRange(user.startIndex..., in: user)).compactMap { Range($0.range, in: user).map { String(user[$0]) } }
             text = "feat(tasks): 添加筛选\n\n" + facts.map { "- \($0)" }.joined(separator: "\n")
         }
-        return (200, try! JSONSerialization.data(withJSONObject: ["choices": [["finish_reason": truncateAt == count ? "length" : "stop", "message": ["content": text]]]]))
+        var response: [String: Any] = ["choices": [["finish_reason": truncateAt == count ? "length" : "stop", "message": ["content": text]]]]
+        if usage.indices.contains(count - 1) { response["usage"] = usage[count - 1] }
+        return (200, try! JSONSerialization.data(withJSONObject: response))
     }
 }
 private final class BatchHTTPProtocol: URLProtocol {
@@ -237,11 +240,14 @@ final class AIBatchingTests: XCTestCase {
         XCTAssertEqual(context.batches.count, 4)
         XCTAssertTrue((350_000...360_000).contains(patch.utf8.count))
         let recorder = BatchHTTPRecorder()
+        recorder.usage = (1...5).map { ["prompt_tokens": $0 * 100, "prompt_cache_hit_tokens": $0 - 1, "completion_tokens": $0 * 10] }
         try await withTransport(recorder, host: "api.deepseek.com") { session, config in
             var config = config; config.model = "deepseek-flash"
-            let result = try await AIClient().generate(context: context, configuration: config, key: "", intent: .commit, session: session)
-            XCTAssertTrue(result.hasPrefix("feat(tasks):"))
-            for index in 1...4 { XCTAssertTrue(result.contains("fact-\(index)")) }
+            let result = try await AIClient().generateWithUsage(context: context, configuration: config, key: "", intent: .commit, session: session)
+            XCTAssertTrue(result.text.hasPrefix("feat(tasks):"))
+            for index in 1...4 { XCTAssertTrue(result.text.contains("fact-\(index)")) }
+            XCTAssertEqual(result.requests.map(\.inputTokens), [100, 200, 300, 400, 500])
+            XCTAssertEqual(result.totalUsage, AIUsage(inputTokens: 1500, cachedTokens: 10, outputTokens: 150))
         }
         XCTAssertEqual(recorder.requests.count, 5)
         XCTAssertTrue(recorder.requests.allSatisfy { $0["deepseekThinking"] == "disabled" })

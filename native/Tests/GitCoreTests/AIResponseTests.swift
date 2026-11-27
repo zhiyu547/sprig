@@ -5,6 +5,29 @@ import XCTest
 @testable import GitCore
 
 final class AIResponseTests: XCTestCase {
+    func testReportedUsageDistinguishesCacheMissAndMissingFields() throws {
+        let examples: [([String: Any], AIUsage)] = [
+            (["prompt_tokens": 30, "prompt_tokens_details": ["cached_tokens": 0], "completion_tokens": 4],
+             AIUsage(inputTokens: 30, cachedTokens: 0, outputTokens: 4)),
+            (["prompt_tokens": 70, "prompt_cache_hit_tokens": 35, "completion_tokens": 8],
+             AIUsage(inputTokens: 70, cachedTokens: 35, outputTokens: 8)),
+            (["prompt_tokens": 20, "completion_tokens": 2], AIUsage(inputTokens: 20, cachedTokens: nil, outputTokens: 2)),
+            (["prompt_tokens": true, "prompt_tokens_details": ["cached_tokens": -2], "completion_tokens": 1.5],
+             AIUsage(inputTokens: nil, cachedTokens: nil, outputTokens: nil))
+        ]
+        let usage = try examples.map { payload, expected in
+            let data = try JSONSerialization.data(withJSONObject: [
+                "choices": [["finish_reason": "stop", "message": ["content": "fix: correct usage"]]],
+                "usage": payload
+            ])
+            let response = try AIResponseParser.parse(data)
+            XCTAssertEqual(response.usage, expected)
+            return response.usage
+        }
+        let partial = AIResult(text: "fix: correct usage", requests: Array(usage.prefix(3)))
+        XCTAssertEqual(partial.totalUsage, AIUsage(inputTokens: 120, cachedTokens: nil, outputTokens: 14))
+    }
+
     func testMiMoCommitTurnsOffThinkingOnlyOnOfficialEndpoints() throws {
         let context = AIContext(stamp: .init(head: "test", branch: "refs/heads/main", indexHash: "test"),
                                 included: ["demo.txt"], excluded: [], patch: "+new title", whitespaceResult: "未执行测试")
