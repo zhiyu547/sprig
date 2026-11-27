@@ -68,7 +68,7 @@ struct WorkspaceSheetView: View {
             case let .newBranch(start): NameSheet(store: store, start: start, tag: false)
             case let .newTag(oid): NameSheet(store: store, start: oid, tag: true)
             case .stash: StashSheet(store: store)
-            case let .aiConfirm(context, compact, intent): AIConfirmSheet(store: store, context: context, compact: compact, intent: intent)
+            case let .aiConfirm(context, compact, intent): AIConfirmSheet(store: store, settings: store.settings, context: context, compact: compact, intent: intent)
             case let .aiResult(context, text, intent): AIResultSheet(store: store, context: context, intent: intent, text: text)
             case let .report(title, body):
                 SheetFrame(store: store, title: title) { ScrollView { Text(body).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }.frame(height: 430) } actions: { Button("关闭") { store.sheet = nil }.keyboardShortcut(.defaultAction) }
@@ -80,12 +80,11 @@ struct WorkspaceSheetView: View {
 struct SheetFrame<Content: View, Actions: View>: View {
     @ObservedObject var store: RepositoryStore
     let title: String
-    var canClose = true
     @ViewBuilder let content: () -> Content
     @ViewBuilder let actions: () -> Actions
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack { Text(title).font(.title3.weight(.semibold)); Spacer(); Button { store.sheet = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).keyboardShortcut(.cancelAction).help("关闭").disabled(!canClose) }
+            HStack { Text(title).font(.title3.weight(.semibold)); Spacer(); Button { store.sheet = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).keyboardShortcut(.cancelAction).help("关闭") }
             Divider()
             content()
             Divider()
@@ -97,9 +96,9 @@ struct SheetFrame<Content: View, Actions: View>: View {
 struct SettingsSheet: View {
     @ObservedObject var store: RepositoryStore
     @ObservedObject var settings: AppSettings
-    @State private var ai = AIConfiguration()
-    @State private var key = ""
-    @State private var keyChanged = false
+    @State private var editingProfile: AIProfile?
+    @State private var language = "中文"
+    @State private var exclusions = ""
     @State private var whitespace = true
     @State private var todo = true
     @State private var signOff = false
@@ -108,26 +107,29 @@ struct SettingsSheet: View {
     @State private var email = ""
     @State private var feedback = ""
     @State private var savingIdentity = false
-    @State private var savingKey = false
     var body: some View {
-        SheetFrame(store: store, title: "Sprig 设置", canClose: !savingKey) {
+        SheetFrame(store: store, title: "Sprig 设置") {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("AI 服务").font(.headline)
                     Text("兼容 Chat Completions 的服务，也可连接本机 Ollama。只在点击生成并确认范围后发送暂存差异。").font(.caption).foregroundStyle(.secondary)
-                    labeled("API 地址") { TextField("https://服务地址/v1", text: $ai.baseURL).onChange(of: ai.baseURL) { _ in key = ""; keyChanged = false } }
-                    labeled("模型名称") { TextField("填写服务商提供的模型 ID", text: $ai.model) }
-                    labeled("API Key") { SecureField("留空保留该地址已有密钥", text: $key).onChange(of: key) { _ in keyChanged = true } }
-                    Text("密钥存入 macOS 钥匙串。切换地址不会迁移密钥；本机免密服务可以不填。").font(.caption2).foregroundStyle(.secondary)
                     HStack {
-                        Picker("输出语言", selection: $ai.language) { Text("中文").tag("中文"); Text("English").tag("English") }.frame(width: 240)
+                        if settings.ai.profiles.isEmpty {
+                            Text("尚未保存 API 配置").foregroundStyle(.secondary)
+                        } else {
+                            Picker("当前 API 配置", selection: Binding(get: { settings.ai.selectedProfile?.id }, set: { id in
+                                if let id { settings.selectAIProfile(id) }
+                            })) {
+                                ForEach(settings.ai.profiles) { profile in Text(profile.name).tag(Optional(profile.id)) }
+                            }
+                        }
                         Spacer()
-                        Button("删除此地址的密钥", action: deleteKey).disabled(ai.baseURL.isEmpty)
+                        Button("新增配置…") { editingProfile = AIProfile() }
+                        Button("编辑配置…") { editingProfile = settings.ai.selectedProfile }.disabled(settings.ai.selectedProfile == nil)
                     }
-                    Toggle("使用 max_completion_tokens 参数", isOn: $ai.modernTokenLimit).font(.caption)
-                    Text("默认使用 max_tokens；仅在服务商要求时切换。").font(.caption2).foregroundStyle(.secondary)
-                    Text("AI 排除规则 · 每行一个文件路径片段").font(.caption)
-                    TextEditor(text: $ai.exclusions).font(.system(size: 11, design: .monospaced)).frame(height: 72).overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
+                    Picker("输出语言", selection: $language) { Text("中文").tag("中文"); Text("English").tag("English") }.frame(width: 240)
+                    Text("AI 排除规则 · 适用于所有配置 · 每行一个文件路径片段").font(.caption)
+                    TextEditor(text: $exclusions).font(.system(size: 11, design: .monospaced)).frame(height: 72).overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
                     Divider()
                     Text("提交选项").font(.headline)
                     Toggle("空白检查失败时阻止提交", isOn: $whitespace)
@@ -145,32 +147,78 @@ struct SettingsSheet: View {
                         }.disabled(savingIdentity || store.busy)
                     }
                 }.textFieldStyle(.roundedBorder).padding(.trailing, 8)
-            }.frame(height: 460).disabled(savingKey)
-            if savingKey { ProgressView("正在访问钥匙串，如有系统提示请完成授权…").controlSize(.small) }
+            }.frame(height: 460)
             if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
         } actions: {
-            Button("取消") { store.sheet = nil }.disabled(savingKey)
-            Button("保存设置") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(savingIdentity || savingKey)
+            Button("取消") { store.sheet = nil }
+            Button("保存设置") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(savingIdentity)
         }.task {
-            ai = settings.ai; whitespace = settings.checkWhitespace; todo = settings.checkTODO; signOff = settings.signOff; author = settings.authorOverride
+            language = settings.ai.language; exclusions = settings.ai.exclusions
+            whitespace = settings.checkWhitespace; todo = settings.checkTODO; signOff = settings.signOff; author = settings.authorOverride
             if let repo = store.repository, let identity = try? await repo.identity() { name = identity.0; email = identity.1 }
+        }.sheet(item: $editingProfile) { profile in
+            AIProfileEditor(settings: settings, profile: profile)
         }
     }
     private func labeled<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View { HStack { Text(label).frame(width: 78, alignment: .leading); content() } }
     private func save() {
-        guard !savingKey else { return }; savingKey = true
-        Task { defer { savingKey = false }; do {
-            ai.baseURL = ai.baseURL.trimmingCharacters(in: .whitespacesAndNewlines); ai.model = ai.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !ai.baseURL.isEmpty { let endpoint = try ai.endpoint(); if keyChanged && !key.isEmpty { try await KeychainStore.save(key, endpoint: endpoint.absoluteString) } }
-            settings.ai = ai; settings.checkWhitespace = whitespace; settings.checkTODO = todo; settings.signOff = signOff; settings.authorOverride = author; settings.save(); store.sheet = nil; store.notice = "设置已保存"
-        } catch { feedback = error.localizedDescription } }
+        settings.ai.language = language; settings.ai.exclusions = exclusions
+        settings.checkWhitespace = whitespace; settings.checkTODO = todo; settings.signOff = signOff; settings.authorOverride = author
+        settings.save(); store.sheet = nil; store.notice = "设置已保存"
     }
-    private func deleteKey() {
-        guard !savingKey else { return }; savingKey = true
-        Task { defer { savingKey = false }; do {
-            try await KeychainStore.save("", endpoint: ai.endpoint().absoluteString)
-            key = ""; keyChanged = false; feedback = "已移除此地址的密钥"
-        } catch { feedback = error.localizedDescription } }
+}
+
+struct AIProfileEditor: View {
+    @ObservedObject var settings: AppSettings
+    @State var profile: AIProfile
+    @Environment(\.dismiss) private var dismiss
+    @State private var key = ""
+    @State private var clearKey = false
+    @State private var saving = false
+    @State private var confirmDelete = false
+    @State private var feedback = ""
+
+    var body: some View {
+        let existing = settings.ai.profiles.contains { $0.id == profile.id }
+        VStack(alignment: .leading, spacing: 14) {
+            Text(existing ? "编辑 API 配置" : "新增 API 配置").font(.title3.weight(.semibold))
+            Form {
+                TextField("配置名称", text: $profile.name, prompt: Text("例如 MiMo 工作账号"))
+                TextField("API 地址", text: $profile.baseURL, prompt: Text("https://服务地址/v1"))
+                    .onChange(of: profile.baseURL) { _ in key = ""; clearKey = false }
+                TextField("模型 ID", text: $profile.model)
+                SecureField("API Key", text: $key, prompt: Text("留空保留该配置在此地址的密钥"))
+                    .disabled(clearKey)
+                if existing { Toggle("清除此地址的已存 Key", isOn: $clearKey).disabled(!key.isEmpty) }
+                Toggle("使用 max_completion_tokens 参数", isOn: $profile.modernTokenLimit)
+            }.textFieldStyle(.roundedBorder).disabled(saving)
+            Text("Key 保存在 macOS 钥匙串。本机免密服务可留空。默认使用 max_tokens。")
+                .font(.caption).foregroundStyle(.secondary)
+            if saving { ProgressView("正在保存配置…").controlSize(.small) }
+            if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+            HStack {
+                if existing {
+                    Button("删除配置…", role: .destructive) { confirmDelete = true }
+                        .confirmationDialog("删除此配置及其已保存的 API Key？", isPresented: $confirmDelete) {
+                            Button("删除配置和 Key", role: .destructive) { update { try await settings.deleteAIProfile(profile.id) } }
+                        }
+                }
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存配置") {
+                    update { try await settings.saveAIProfile(profile, key: clearKey ? "" : (key.isEmpty ? nil : key)) }
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }.disabled(saving)
+        }.padding(24).frame(width: 540).interactiveDismissDisabled(saving)
+    }
+
+    private func update(_ action: @escaping @MainActor () async throws -> Void) {
+        saving = true; feedback = ""
+        Task {
+            defer { saving = false }
+            do { try await action(); dismiss() }
+            catch { feedback = error.localizedDescription }
+        }
     }
 }
 
@@ -276,6 +324,7 @@ struct StashSheet: View {
 }
 struct AIConfirmSheet: View {
     @ObservedObject var store: RepositoryStore
+    @ObservedObject var settings: AppSettings
     let context: AIContext
     let compact: AIContext?
     let intent: AIIntent
@@ -285,9 +334,19 @@ struct AIConfirmSheet: View {
     var body: some View {
         let payload = intent == .review || sendFullDiff ? context : compact
         let batches = payload?.batches ?? []
+        let profiles = settings.ai.configuredProfiles
+        let profile = profiles.first { $0.id == settings.ai.selectedID } ?? profiles.first
         SheetFrame(store: store, title: !context.canGenerate ? "暂无可发送的暂存内容" : intent == .commit ? "生成提交说明" : "AI 检查暂存代码") {
             Text(context.coverage).font(.headline)
-            Text("服务：\((try? store.settings.ai.endpoint().absoluteString) ?? store.settings.ai.baseURL)\n模型：\(store.settings.ai.model)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if let profile {
+                Picker("API 配置", selection: Binding(get: { Optional(profile.id) }, set: { id in
+                    if let id { settings.selectAIProfile(id) }
+                })) {
+                    ForEach(profiles) { item in Text(item.name).tag(Optional(item.id)) }
+                }
+                Text("\((try? profile.configuration.endpoint().absoluteString) ?? profile.baseURL)\n模型 \(profile.model)")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             if intent == .commit, context.canGenerate {
                 Picker("发送范围", selection: $sendFullDiff) {
                     Text("省 Token").tag(false)
@@ -334,8 +393,8 @@ struct AIConfirmSheet: View {
             Button("返回") { store.sheet = nil }
             if !context.excluded.isEmpty { Button("AI 排除设置…") { store.sheet = WorkspaceSheet(kind: .settings) } }
             Button("确认并" + (intent == .commit ? "生成" : "检查")) {
-                if let payload { store.generateAI(payload, intent: intent) }
-            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(payload?.canGenerate != true)
+                if let payload, let profile { store.generateAI(payload, intent: intent, profile: profile) }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(payload?.canGenerate != true || profile == nil)
         }
     }
 }

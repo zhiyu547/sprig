@@ -320,29 +320,32 @@ extension RepositoryStore {
     }
     func prepareAI(_ intent: AIIntent) {
         guard !busy, let repository else { return }
-        guard !settings.ai.baseURL.isEmpty, !settings.ai.model.isEmpty else { sheet = WorkspaceSheet(kind: .settings); notice = "请先配置 AI 接口地址、模型和 API Key。"; return }
+        guard let profile = settings.ai.configuredProfiles.first else { sheet = WorkspaceSheet(kind: .settings); notice = "请先保存一套 AI API 配置。"; return }
+        let configuration = settings.ai.configuration(for: profile)
         error = nil; notice = nil
         busy = true; busyTitle = "准备 AI 读取范围"
         Task {
             do {
-                let context = try await repository.aiContext(configuration: settings.ai)
+                let context = try await repository.aiContext(configuration: configuration)
                 let compact = intent == .commit ? await Task.detached { context.compactForCommit() }.value : nil
                 sheet = WorkspaceSheet(kind: .aiConfirm(context, compact: compact, intent: intent))
             } catch { self.error = error.localizedDescription }
             busy = false; busyTitle = ""
         }
     }
-    func generateAI(_ context: AIContext, intent: AIIntent) {
+    func generateAI(_ context: AIContext, intent: AIIntent, profile: AIProfile) {
         guard !busy, context.canGenerate, let repository else { return }
         error = nil; notice = nil; sheet = nil; busy = true; busyTitle = "AI 正在核对暂存内容"
         aiStartedAt = Date(); aiRequestID = UUID(); let requestID = aiRequestID
-        let configuration = settings.ai
+        settings.selectAIProfile(profile.id)
+        let configuration = settings.ai.configuration(for: profile)
         operationTask = Task {
             do {
                 guard context.stamp == (try await repository.stamp()) else { throw GitError.message("暂存内容已变化，请重新生成。") }
                 guard requestID == aiRequestID else { return }
                 busyTitle = "AI 正在读取密钥 · 如有系统提示请授权"
-                let endpoint = try configuration.endpoint().absoluteString, key = try await KeychainStore.read(endpoint: endpoint)
+                let endpoint = try configuration.endpoint().absoluteString
+                let key = try await KeychainStore.read(profile: profile, endpoint: endpoint)
                 try Task.checkCancellation()
                 guard requestID == aiRequestID else { return }
                 let result = try await AIClient().generate(context: context, configuration: configuration, key: key, intent: intent) { [self] title in

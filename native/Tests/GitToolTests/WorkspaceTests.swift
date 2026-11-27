@@ -100,8 +100,7 @@ final class WorkspaceTests: XCTestCase {
         let repo = try await GitRepository.open(root)
         try await repo.checked(["add", "--", "module.txt"])
         store.repository = repo
-        var config = AIConfiguration(); config.baseURL = "https://fixture.invalid/v1"; config.model = "fixture"
-        store.settings.ai = config
+        store.settings.ai.profiles = [AIProfile(name: "Fixture", baseURL: "https://fixture.invalid/v1", model: "fixture")]
 
         for intent in [AIIntent.commit, .review] {
             store.sheet = nil
