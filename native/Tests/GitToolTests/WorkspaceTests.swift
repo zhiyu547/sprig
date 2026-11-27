@@ -171,4 +171,51 @@ final class WorkspaceTests: XCTestCase {
             } else { XCTAssertNil(compact) }
         }
     }
+
+    @MainActor func testCLIProfileGeneratesFromTheConfirmedStagedSnapshot() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sprig-cli-preview-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let store = RepositoryStore()
+        defer { store.stop(); try? FileManager.default.removeItem(at: root) }
+        let initial = try await CommandRunner().run(["init", "-b", "main"], at: root)
+        XCTAssertEqual(initial.code, 0, initial.error)
+        try Data("visible-staged-change\n".utf8).write(to: root.appendingPathComponent("module.txt"))
+        try Data("excluded-fixture-content\n".utf8).write(to: root.appendingPathComponent(".env"))
+        let repo = try await GitRepository.open(root)
+        try await repo.checked(["add", "--", "module.txt", ".env"])
+        store.repository = repo
+
+        let executable = root.appendingPathComponent("claude-test")
+        let script = #"""
+        #!/bin/sh
+        set -eu
+        input=$(/bin/cat)
+        printf '%s\n' "$input" | /usr/bin/grep -Fq visible-staged-change
+        ! printf '%s\n' "$input" | /usr/bin/grep -Fq excluded-fixture-content
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"feat: add module"}'
+        """#
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let profile = AIProfile(name: "Local CLI", cliProvider: .claude, cliPath: executable.path)
+        store.settings.ai.profiles = [profile]
+        store.settings.ai.selectedID = profile.id
+        store.settings.ai.exclusions = ".env"
+        func settle() async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while store.busy && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        }
+
+        store.prepareAI(.commit)
+        try await settle()
+        guard case let .aiConfirm(_, compact?, intent)? = store.sheet?.kind else {
+            return XCTFail(store.error ?? "Expected an AI input confirmation")
+        }
+        store.generateAI(compact, intent: intent, profile: profile, cliExecutable: executable)
+        try await settle()
+        guard case let .aiResult(_, result, .commit)? = store.sheet?.kind else {
+            return XCTFail(store.error ?? "Expected the CLI result")
+        }
+        XCTAssertEqual(result.text, "feat: add module")
+        XCTAssertEqual(result.requests.count, 1)
+    }
 }

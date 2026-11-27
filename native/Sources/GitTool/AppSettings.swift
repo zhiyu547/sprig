@@ -13,6 +13,13 @@ struct AIProfile: Codable, Identifiable, Sendable {
     var model = ""
     var modernTokenLimit = false
     var legacyKeyEndpoint: String? = nil
+    var cliProvider: AICLIProvider? = nil
+    var cliPath: String? = nil
+    var cliEffort: AICLIEffort? = nil
+
+    var cliConfiguration: AICLIConfiguration? {
+        cliProvider.map { AICLIConfiguration(provider: $0, path: cliPath ?? "", model: model, effort: cliEffort ?? .automatic) }
+    }
 
     var configuration: AIConfiguration {
         var configuration = AIConfiguration()
@@ -47,7 +54,10 @@ struct AIProfiles: Codable {
 
     var selectedProfile: AIProfile? { profiles.first { $0.id == selectedID } ?? profiles.first }
     var configuredProfiles: [AIProfile] {
-        profiles.filter { !$0.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (try? $0.configuration.endpoint()) != nil }
+        profiles.filter { profile in
+            if let cli = profile.cliConfiguration { return (try? cli.validate()) != nil }
+            return !profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (try? profile.configuration.endpoint()) != nil
+        }
     }
 
     func configuration(for profile: AIProfile) -> AIConfiguration {
@@ -97,9 +107,15 @@ struct AIProfiles: Codable {
         profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !profile.name.isEmpty, !profile.model.isEmpty else { throw GitError.message("请输入配置名称和模型 ID。") }
-        let endpoint = try profile.configuration.endpoint().absoluteString
-        if let key { try await KeychainStore.save(key, profile: profile, endpoint: endpoint) }
+        profile.cliPath = profile.cliPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !profile.name.isEmpty else { throw GitError.message("请输入配置名称。") }
+        if let cli = profile.cliConfiguration {
+            try cli.validate()
+        } else {
+            guard !profile.model.isEmpty else { throw GitError.message("请输入 API 模型 ID。") }
+            let endpoint = try profile.configuration.endpoint().absoluteString
+            if let key { try await KeychainStore.save(key, profile: profile, endpoint: endpoint) }
+        }
         if let index = ai.profiles.firstIndex(where: { $0.id == profile.id }) {
             ai.profiles[index] = profile
         } else { ai.profiles.append(profile) }
@@ -108,7 +124,7 @@ struct AIProfiles: Codable {
     }
     func deleteAIProfile(_ id: UUID) async throws {
         guard let profile = ai.profiles.first(where: { $0.id == id }) else { return }
-        try await KeychainStore.delete(profile: profile)
+        if profile.cliProvider == nil || !profile.baseURL.isEmpty { try await KeychainStore.delete(profile: profile) }
         ai.profiles.removeAll { $0.id == id }
         if ai.selectedID == id { ai.selectedID = ai.profiles.first?.id }
         saveAI()

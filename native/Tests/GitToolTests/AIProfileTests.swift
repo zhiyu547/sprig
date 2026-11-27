@@ -6,6 +6,27 @@ import XCTest
 import GitCore
 
 final class AIProfileTests: XCTestCase {
+    @MainActor func testCLIProfilePersistsAlongsideHTTPProfile() async throws {
+        let suite = "Sprig.AICLIProfiles.\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(preferences: preferences)
+        let api = AIProfile(name: "API", baseURL: "https://fixture.invalid/v1", model: "fixture")
+        try await settings.saveAIProfile(api)
+        let cli = AIProfile(name: "Local Gemini", model: "gemini-3.1-pro-preview", cliProvider: .gemini,
+                            cliPath: " ~/tools/gemini ", cliEffort: .medium)
+        try await settings.saveAIProfile(cli)
+
+        let reopened = AppSettings(preferences: preferences)
+        XCTAssertEqual(reopened.ai.configuredProfiles.map(\.id), [api.id, cli.id])
+        let selected = try XCTUnwrap(reopened.ai.selectedProfile?.cliConfiguration)
+        XCTAssertEqual(selected.provider, .gemini)
+        XCTAssertEqual(selected.path, "~/tools/gemini")
+        XCTAssertEqual(selected.effort, .medium)
+        reopened.selectAIProfile(api.id)
+        XCTAssertNil(reopened.ai.selectedProfile?.cliConfiguration)
+    }
+
     @MainActor func testLegacyConfigurationKeepsItsKeyAndSharedRulesAfterSwitching() async throws {
         let suite = "Sprig.AIProfiles.\(UUID())"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -98,7 +98,7 @@ struct SettingsSheet: View {
     @ObservedObject var settings: AppSettings
     @State private var editingProfile: AIProfile?
     @State private var language = "中文"
-    @State private var exclusions = ""
+    @State private var exclusions = AIConfiguration().exclusions
     @State private var whitespace = true
     @State private var todo = true
     @State private var signOff = false
@@ -112,12 +112,12 @@ struct SettingsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("AI 服务").font(.headline)
-                    Text("兼容 Chat Completions 的服务，也可连接本机 Ollama。只在点击生成并确认范围后发送暂存差异。").font(.caption).foregroundStyle(.secondary)
+                    Text("支持 Chat Completions API 和本机已安装的 CLI。确认范围后才将脱敏差异交给所选服务。").font(.caption).foregroundStyle(.secondary)
                     HStack {
                         if settings.ai.profiles.isEmpty {
-                            Text("尚未保存 API 配置").foregroundStyle(.secondary)
+                            Text("尚未保存 AI 配置").foregroundStyle(.secondary)
                         } else {
-                            Picker("当前 API 配置", selection: Binding(get: { settings.ai.selectedProfile?.id }, set: { id in
+                            Picker("当前 AI 配置", selection: Binding(get: { settings.ai.selectedProfile?.id }, set: { id in
                                 if let id { settings.selectAIProfile(id) }
                             })) {
                                 ForEach(settings.ai.profiles) { profile in Text(profile.name).tag(Optional(profile.id)) }
@@ -181,26 +181,36 @@ struct AIProfileEditor: View {
     var body: some View {
         let existing = settings.ai.profiles.contains { $0.id == profile.id }
         VStack(alignment: .leading, spacing: 14) {
-            Text(existing ? "编辑 API 配置" : "新增 API 配置").font(.title3.weight(.semibold))
+            Text(existing ? "编辑 AI 配置" : "新增 AI 配置").font(.title3.weight(.semibold))
             Form {
-                TextField("配置名称", text: $profile.name, prompt: Text("例如 MiMo 工作账号"))
-                TextField("API 地址", text: $profile.baseURL, prompt: Text("https://服务地址/v1"))
-                    .onChange(of: profile.baseURL) { _ in key = ""; clearKey = false }
-                TextField("模型 ID", text: $profile.model)
-                SecureField("API Key", text: $key, prompt: Text("留空保留该配置在此地址的密钥"))
-                    .disabled(clearKey)
-                if existing { Toggle("清除此地址的已存 Key", isOn: $clearKey).disabled(!key.isEmpty) }
-                Toggle("使用 max_completion_tokens 参数", isOn: $profile.modernTokenLimit)
+                TextField("配置名称", text: $profile.name, prompt: Text("例如工作账号"))
+                Picker("服务类型", selection: $profile.cliProvider) {
+                    Text("API").tag(nil as AICLIProvider?)
+                    ForEach(AICLIProvider.allCases) { provider in Text(provider.title).tag(Optional(provider)) }
+                }.onChange(of: profile.cliProvider) { _ in
+                    profile.model = ""; profile.cliPath = nil; profile.cliEffort = nil; key = ""; clearKey = false
+                }
+                if let cli = profile.cliConfiguration {
+                    cliFields(cli)
+                } else {
+                    TextField("API 地址", text: $profile.baseURL, prompt: Text("https://服务地址/v1"))
+                        .onChange(of: profile.baseURL) { _ in key = ""; clearKey = false }
+                    TextField("模型 ID", text: $profile.model)
+                    SecureField("API Key", text: $key, prompt: Text("留空保留该配置在此地址的密钥"))
+                        .disabled(clearKey)
+                    if existing { Toggle("清除此地址的已存 Key", isOn: $clearKey).disabled(!key.isEmpty) }
+                    Toggle("使用 max_completion_tokens 参数", isOn: $profile.modernTokenLimit)
+                }
             }.textFieldStyle(.roundedBorder).disabled(saving)
-            Text("Key 保存在 macOS 钥匙串。本机免密服务可留空。默认使用 max_tokens。")
+            Text(profile.cliProvider == nil ? "Key 保存在 macOS 钥匙串。本机免密服务可留空。默认使用 max_tokens。" : "请先在终端完成 CLI 登录。用量按 CLI 当前的账号和模型计算。")
                 .font(.caption).foregroundStyle(.secondary)
             if saving { ProgressView("正在保存配置…").controlSize(.small) }
             if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
             HStack {
                 if existing {
                     Button("删除配置…", role: .destructive) { confirmDelete = true }
-                        .confirmationDialog("删除此配置及其已保存的 API Key？", isPresented: $confirmDelete) {
-                            Button("删除配置和 Key", role: .destructive) { update { try await settings.deleteAIProfile(profile.id) } }
+                        .confirmationDialog("删除此配置及其已保存的 API Key（如有）？", isPresented: $confirmDelete) {
+                            Button("删除配置", role: .destructive) { update { try await settings.deleteAIProfile(profile.id) } }
                         }
                 }
                 Spacer()
@@ -210,6 +220,30 @@ struct AIProfileEditor: View {
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }.disabled(saving)
         }.padding(24).frame(width: 540).interactiveDismissDisabled(saving)
+    }
+
+    @ViewBuilder private func cliFields(_ cli: AICLIConfiguration) -> some View {
+        TextField("CLI 路径", text: Binding(get: { profile.cliPath ?? "" }, set: { profile.cliPath = $0 }),
+                  prompt: Text("留空自动检测，可填写绝对路径或 ~/…"))
+        let path = cli.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detection = AICLIConfiguration(provider: cli.provider, path: path)
+        if let executable = try? detection.executable() {
+            Text(executable.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        } else {
+            Text(path.isEmpty ? "尚未检测到 \(cli.provider.title)" : "路径不存在或文件不可运行").font(.caption).foregroundStyle(.orange)
+        }
+        HStack {
+            TextField("模型 ID", text: $profile.model, prompt: Text("留空使用默认模型"))
+            Menu("选择模型") {
+                Button("CLI 默认") { profile.model = "" }
+                ForEach(cli.provider.suggestedModels, id: \.self) { model in Button(model) { profile.model = model } }
+            }
+        }.onChange(of: profile.model) { _ in
+            if let updated = profile.cliConfiguration, !updated.availableEfforts.contains(updated.effort) { profile.cliEffort = nil }
+        }
+        Picker("思考强度", selection: Binding(get: { profile.cliEffort ?? .automatic }, set: { profile.cliEffort = $0 })) {
+            ForEach(cli.availableEfforts) { effort in Text(effort.title).tag(effort) }
+        }
     }
 
     private func update(_ action: @escaping @MainActor () async throws -> Void) {
@@ -336,16 +370,30 @@ struct AIConfirmSheet: View {
         let batches = payload?.batches ?? []
         let profiles = settings.ai.configuredProfiles
         let profile = profiles.first { $0.id == settings.ai.selectedID } ?? profiles.first
+        let cli = profile?.cliConfiguration
+        let cliResolution = cli.map { configuration in Result { try configuration.executable() } }
+        let cliExecutable = cliResolution.flatMap { try? $0.get() }
         SheetFrame(store: store, title: !context.canGenerate ? "暂无可发送的暂存内容" : intent == .commit ? "生成提交说明" : "AI 检查暂存代码") {
             Text(context.coverage).font(.headline)
             if let profile {
-                Picker("API 配置", selection: Binding(get: { Optional(profile.id) }, set: { id in
+                Picker("AI 配置", selection: Binding(get: { Optional(profile.id) }, set: { id in
                     if let id { settings.selectAIProfile(id) }
                 })) {
                     ForEach(profiles) { item in Text(item.name).tag(Optional(item.id)) }
                 }
-                Text("\((try? profile.configuration.endpoint().absoluteString) ?? profile.baseURL)\n模型 \(profile.model)")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                if let cli, let cliResolution {
+                    Text("\(cli.provider.title) · 模型 \(cli.model.isEmpty ? "CLI 默认" : cli.model) · 思考强度 \(cli.effort.title)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    switch cliResolution {
+                    case .success(let executable):
+                        Text(executable.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    case .failure(let error):
+                        Text(error.localizedDescription).font(.caption).foregroundStyle(.orange)
+                    }
+                } else {
+                    Text("\((try? profile.configuration.endpoint().absoluteString) ?? profile.baseURL)\n模型 \(profile.model)")
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
             }
             if intent == .commit, context.canGenerate {
                 Picker("发送范围", selection: $sendFullDiff) {
@@ -354,7 +402,8 @@ struct AIConfirmSheet: View {
                 }.pickerStyle(.segmented).onChange(of: sendFullDiff) { _ in previewIndex = 0 }
             }
             if let payload, payload.canGenerate {
-                let calls = batches.count == 1 ? "1 次请求" : (intent == .commit ? "至少 \(batches.count + 1) 次请求（含汇总）" : "\(batches.count) 次请求")
+                let unit = cli == nil ? "请求" : " CLI 调用"
+                let calls = batches.count == 1 ? "1 次\(unit)" : (intent == .commit ? "至少 \(batches.count + 1) 次\(unit)（含汇总）" : "\(batches.count) 次\(unit)")
                 Text("差异约 \((payload.patch.utf8.count + 999) / 1000) KB · " + calls)
                     .font(.subheadline.weight(.medium)).foregroundStyle(Palette.mint)
                 if let omitted = payload.omittedChangedLines {
@@ -391,10 +440,11 @@ struct AIConfirmSheet: View {
             Text(context.canGenerate ? "发送当前预览的差异和覆盖统计。分段汇总还会发送分析结果，排除清单仅在本机展示。" : "所选文件均已排除，尚未调用 AI。请根据上方原因调整排除规则或选择其他暂存文件。").font(.caption).foregroundStyle(.secondary)
         } actions: {
             Button("返回") { store.sheet = nil }
-            if !context.excluded.isEmpty { Button("AI 排除设置…") { store.sheet = WorkspaceSheet(kind: .settings) } }
+            if !context.excluded.isEmpty || (cli != nil && cliExecutable == nil) { Button("AI 设置…") { store.sheet = WorkspaceSheet(kind: .settings) } }
             Button("确认并" + (intent == .commit ? "生成" : "检查")) {
-                if let payload, let profile { store.generateAI(payload, intent: intent, profile: profile) }
-            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(payload?.canGenerate != true || profile == nil)
+                if let payload, let profile { store.generateAI(payload, intent: intent, profile: profile, cliExecutable: cliExecutable) }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .disabled(payload?.canGenerate != true || profile == nil || (cli != nil && cliExecutable == nil))
         }
     }
 }

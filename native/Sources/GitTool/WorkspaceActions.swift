@@ -320,7 +320,7 @@ extension RepositoryStore {
     }
     func prepareAI(_ intent: AIIntent) {
         guard !busy, let repository else { return }
-        guard let profile = settings.ai.configuredProfiles.first else { sheet = WorkspaceSheet(kind: .settings); notice = "请先保存一套 AI API 配置。"; return }
+        guard let profile = settings.ai.configuredProfiles.first else { sheet = WorkspaceSheet(kind: .settings); notice = "请先保存一套 AI 服务配置。"; return }
         let configuration = settings.ai.configuration(for: profile)
         error = nil; notice = nil
         busy = true; busyTitle = "准备 AI 读取范围"
@@ -333,7 +333,7 @@ extension RepositoryStore {
             busy = false; busyTitle = ""
         }
     }
-    func generateAI(_ context: AIContext, intent: AIIntent, profile: AIProfile) {
+    func generateAI(_ context: AIContext, intent: AIIntent, profile: AIProfile, cliExecutable: URL?) {
         guard !busy, context.canGenerate, let repository else { return }
         error = nil; notice = nil; sheet = nil; busy = true; busyTitle = "AI 正在核对暂存内容"
         aiStartedAt = Date(); aiRequestID = UUID(); let requestID = aiRequestID
@@ -343,16 +343,25 @@ extension RepositoryStore {
             do {
                 guard context.stamp == (try await repository.stamp()) else { throw GitError.message("暂存内容已变化，请重新生成。") }
                 guard requestID == aiRequestID else { return }
-                busyTitle = "AI 正在读取密钥 · 如有系统提示请授权"
-                let endpoint = try configuration.endpoint().absoluteString
-                let key = try await KeychainStore.read(profile: profile, endpoint: endpoint)
-                try Task.checkCancellation()
-                guard requestID == aiRequestID else { return }
-                let result = try await AIClient().generateWithUsage(context: context, configuration: configuration, key: key, intent: intent) { [self] title in
+                let progress: @Sendable (String) async -> Void = { [self] title in
                     await MainActor.run {
                         guard requestID == self.aiRequestID else { return }
                         self.busyTitle = title + " · 单次最多等待 90 秒"
                     }
+                }
+                let client = AIClient(), result: AIResult
+                if let cli = profile.cliConfiguration {
+                    guard let cliExecutable else { throw GitError.message("请先在设置中确认 \(cli.provider.title) 的可执行文件路径。") }
+                    busyTitle = "正在启动 \(cli.provider.title)"
+                    result = try await client.generateWithCLI(context: context, configuration: configuration, cli: cli,
+                                                              executable: cliExecutable, intent: intent, progress: progress)
+                } else {
+                    busyTitle = "AI 正在读取密钥 · 如有系统提示请授权"
+                    let endpoint = try configuration.endpoint().absoluteString
+                    let key = try await KeychainStore.read(profile: profile, endpoint: endpoint)
+                    try Task.checkCancellation()
+                    guard requestID == aiRequestID else { return }
+                    result = try await client.generateWithUsage(context: context, configuration: configuration, key: key, intent: intent, progress: progress)
                 }
                 try Task.checkCancellation()
                 guard requestID == aiRequestID else { return }

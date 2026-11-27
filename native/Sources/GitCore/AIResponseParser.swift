@@ -65,7 +65,12 @@ enum AIResponseParser {
         } else {
             throw failure("AI 响应格式不兼容：content 应为正文或文本内容块。")
         }
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try finalText(text, hasReasoning: hasReasoning, failure: failure), tokens)
+    }
+
+    static func finalText(_ response: String, hasReasoning: Bool = false,
+                          failure: (String) -> GitError = GitError.message) throws -> String {
+        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```"), text.hasSuffix("```") {
             let lines = text.components(separatedBy: "\n")
             if lines.count > 2 { text = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -76,10 +81,10 @@ enum AIResponseParser {
                           : "AI 服务返回成功，但最终正文为空；请重试或查看服务端调用记录，原草稿已保留。")
         }
         guard text.utf8.count <= 100_000, !text.contains("\0") else { throw failure("AI 返回内容过长或包含不支持的字符。") }
-        return (text, tokens)
+        return text
     }
 
-    private static func tokenCount(_ value: Any?) -> Int? {
+    static func tokenCount(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               let count = number as? Int, count >= 0 else { return nil }
         return count

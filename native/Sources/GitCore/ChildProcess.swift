@@ -4,52 +4,70 @@
 import Foundation
 import Darwin
 
-/// A dedicated process group owns Git and its transport/hooks. Keep the leader
+/// A dedicated process group owns the command and its helpers. Keep the leader
 /// waitable until the pipes are closed, so its PID cannot be reused while we
 /// signal the group. All methods run on the command's background worker.
-final class GitSubprocess {
+final class ChildProcess {
     let pid: pid_t
     private var descriptors: [Int32]
     private var reaped = false
+    private var exited = false
+    private let label: String
+    private let fileOutput: Bool
 
-    init(executable: String, arguments: [String], environment: [String: String], directory: URL) throws {
+    init(executable: String, arguments: [String], environment: [String: String], directory: URL, input: URL?, stdout: URL?, label: String) throws {
+        self.label = label
+        fileOutput = stdout != nil
+        func check(_ code: Int32) throws {
+            if code != 0 { throw GitError.message("无法启动 \(label)：" + String(cString: strerror(code))) }
+        }
+        func pipeError() -> GitError { .message("\(label) 进程读写失败：" + String(cString: strerror(errno))) }
         var output: [Int32] = [-1, -1], errors: [Int32] = [-1, -1]
-        guard pipe(&output) == 0 else { throw Self.systemError() }
+        if let stdout {
+            output[0] = open(stdout.path, O_RDONLY | O_CLOEXEC)
+            guard output[0] >= 0 else { throw pipeError() }
+        } else if pipe(&output) != 0 { throw pipeError() }
         guard pipe(&errors) == 0 else {
-            output.forEach { close($0) }
-            throw Self.systemError()
+            let failure = pipeError()
+            for fd in output where fd >= 0 { close(fd) }
+            throw failure
         }
         var transferred = false
         defer {
-            close(output[1]); close(errors[1])
+            if output[1] >= 0 { close(output[1]) }
+            close(errors[1])
             if !transferred { close(output[0]); close(errors[0]) }
         }
         for fd in [output[0], errors[0]] {
-            guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw Self.systemError() }
+            guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw pipeError() }
         }
         var actions: posix_spawn_file_actions_t?, attributes: posix_spawnattr_t?
-        try Self.check(posix_spawn_file_actions_init(&actions))
+        try check(posix_spawn_file_actions_init(&actions))
         defer { posix_spawn_file_actions_destroy(&actions) }
-        try Self.check(posix_spawnattr_init(&attributes))
+        try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
         // The _np spelling also builds with the macOS 13–15 SDKs used by CI.
-        try Self.check(posix_spawn_file_actions_addchdir_np(&actions, directory.path))
-        try Self.check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
-        try Self.check(posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO))
-        try Self.check(posix_spawn_file_actions_adddup2(&actions, errors[1], STDERR_FILENO))
+        try check(posix_spawn_file_actions_addchdir_np(&actions, directory.path))
+        try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, input?.path ?? "/dev/null", O_RDONLY, 0))
+        if let stdout {
+            try check(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, stdout.path, O_WRONLY | O_TRUNC, 0))
+        } else {
+            try check(posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO))
+        }
+        try check(posix_spawn_file_actions_adddup2(&actions, errors[1], STDERR_FILENO))
         // CLOEXEC_DEFAULT also prevents concurrent commands inheriting our pipes.
-        try Self.check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)))
-        try Self.check(posix_spawnattr_setpgroup(&attributes, 0))
+        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)))
+        try check(posix_spawnattr_setpgroup(&attributes, 0))
         var defaults = sigset_t(), mask = sigset_t()
         sigemptyset(&defaults); sigemptyset(&mask)
         for signal in [SIGINT, SIGTERM, SIGHUP, SIGPIPE, SIGCHLD] { sigaddset(&defaults, signal) }
-        try Self.check(posix_spawnattr_setsigdefault(&attributes, &defaults))
-        try Self.check(posix_spawnattr_setsigmask(&attributes, &mask))
+        try check(posix_spawnattr_setsigdefault(&attributes, &defaults))
+        try check(posix_spawnattr_setsigmask(&attributes, &mask))
         let argv = ([executable] + arguments).map { strdup($0) } + [nil]
         let envp = environment.map { strdup($0.key + "=" + $0.value) } + [nil]
         defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
         var child: pid_t = 0
-        try Self.check(posix_spawn(&child, executable, &actions, &attributes, argv, envp))
+        try check(posix_spawn(&child, executable, &actions, &attributes, argv, envp))
         pid = child; descriptors = [output[0], errors[0]]; transferred = true
     }
 
@@ -63,9 +81,12 @@ final class GitSubprocess {
         for _ in 0..<8 {
             let count = Darwin.read(descriptors[stream], &buffer, buffer.count)
             if count > 0 { output.append(contentsOf: buffer.prefix(count)) }
-            else if count == 0 { close(descriptors[stream]); descriptors[stream] = -1; break }
+            else if count == 0 {
+                if stream != 0 || !fileOutput || exited { close(descriptors[stream]); descriptors[stream] = -1 }
+                break
+            }
             else if errno == EAGAIN || errno == EWOULDBLOCK { break }
-            else if errno != EINTR { throw Self.systemError() }
+            else if errno != EINTR { throw systemError() }
         }
         return output
     }
@@ -74,16 +95,19 @@ final class GitSubprocess {
         var info = siginfo_t()
         if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0 {
             if errno == EINTR { return nil }
-            throw Self.systemError()
+            throw systemError()
         }
         guard info.si_pid == pid else { return nil }
+        exited = true
         return info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status
     }
 
     func signalGroup(_ signal: Int32) { if !reaped { kill(-pid, signal) } }
 
     func poll() {
-        var fds = descriptors.map { pollfd(fd: $0, events: Int16(POLLIN | POLLHUP), revents: 0) }
+        var fds = descriptors.enumerated().map { index, fd in
+            pollfd(fd: index == 0 && fileOutput ? -1 : fd, events: Int16(POLLIN | POLLHUP), revents: 0)
+        }
         _ = Darwin.poll(&fds, nfds_t(fds.count), 20)
     }
 
@@ -109,8 +133,5 @@ final class GitSubprocess {
     deinit {
         if !reaped { signalGroup(SIGKILL); finish() }
     }
-    private static func check(_ code: Int32) throws {
-        if code != 0 { throw GitError.message("无法启动 Git：" + String(cString: strerror(code))) }
-    }
-    private static func systemError() -> GitError { .message("Git 进程读写失败：" + String(cString: strerror(errno))) }
+    private func systemError() -> GitError { .message("\(label) 进程读写失败：" + String(cString: strerror(errno))) }
 }

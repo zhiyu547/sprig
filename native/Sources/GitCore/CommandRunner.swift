@@ -28,27 +28,19 @@ public struct CommandRunner: Sendable {
     public init(executable: String = "/usr/bin/git") { self.executable = executable }
 
     public func run(_ arguments: [String], at directory: URL, limit: Int = 4_000_000, timeout: TimeInterval = 15, indexFile: URL? = nil) async throws -> CommandResult {
-        try await runCommand(arguments, at: directory, limit: limit, timeout: timeout, indexFile: indexFile, network: nil)
+        try await runGit(arguments, at: directory, limit: limit, timeout: timeout, indexFile: indexFile, network: nil)
     }
 
     public func runNetwork(_ arguments: [String], at directory: URL, operation: GitNetworkOperation = GitNetworkOperation()) async throws -> CommandResult {
-        try await runCommand(arguments, at: directory, limit: 4_000_000, timeout: operation.maximumDuration, indexFile: nil, network: operation)
+        try await runGit(arguments, at: directory, limit: 4_000_000, timeout: operation.maximumDuration, indexFile: nil, network: operation)
     }
 
-    private func runCommand(_ arguments: [String], at directory: URL, limit: Int, timeout: TimeInterval, indexFile: URL?, network: GitNetworkOperation?) async throws -> CommandResult {
-        try network?.checkCancellation()
-        try Task.checkCancellation()
-        let state = CommandState()
-        return try await withTaskCancellationHandler(operation: {
-            try await Task.detached(priority: .userInitiated) {
-                try execute(arguments, at: directory, limit: limit, timeout: timeout, state: state, indexFile: indexFile, network: network)
-            }.value
-        }, onCancel: { state.stop(CancellationError()) })
+    func runCLI(_ arguments: [String], at directory: URL, input: URL, stdout: URL, environment: [String: String], label: String, timeout: TimeInterval) async throws -> CommandResult {
+        try await runCommand(arguments, at: directory, input: input, stdout: stdout, environment: environment,
+                             label: label, limit: 1_000_000, timeout: timeout, network: nil)
     }
 
-    private func execute(_ arguments: [String], at directory: URL, limit: Int, timeout: TimeInterval, state: CommandState, indexFile: URL?, network: GitNetworkOperation?) throws -> CommandResult {
-        if let failure = state.failure() { throw failure }
-        try network?.checkCancellation()
+    private func runGit(_ arguments: [String], at directory: URL, limit: Int, timeout: TimeInterval, indexFile: URL?, network: GitNetworkOperation?) async throws -> CommandResult {
         // Stash uses internal magic pathspecs when removing saved untracked files.
         // It accepts no user paths here; literal mode would silently leave those files behind.
         let pathMode = arguments.first == "stash" ? [] : ["--literal-pathspecs"]
@@ -61,7 +53,26 @@ public struct CommandRunner: Sendable {
         environment["GIT_EDITOR"] = "/usr/bin/true"
         environment["GIT_SEQUENCE_EDITOR"] = "/usr/bin/true"
         if let indexFile { environment["GIT_INDEX_FILE"] = indexFile.path }
-        let process = try GitSubprocess(executable: executable, arguments: commandArguments, environment: environment, directory: directory)
+        return try await runCommand(commandArguments, at: directory, input: nil, stdout: nil, environment: environment, label: "Git",
+                                    limit: limit, timeout: timeout, network: network)
+    }
+
+    private func runCommand(_ arguments: [String], at directory: URL, input: URL?, stdout: URL?, environment: [String: String], label: String, limit: Int, timeout: TimeInterval, network: GitNetworkOperation?) async throws -> CommandResult {
+        try network?.checkCancellation()
+        try Task.checkCancellation()
+        let state = CommandState()
+        return try await withTaskCancellationHandler(operation: {
+            try await Task.detached(priority: .userInitiated) {
+                try execute(arguments, at: directory, input: input, stdout: stdout, environment: environment, label: label,
+                            limit: limit, timeout: timeout, state: state, network: network)
+            }.value
+        }, onCancel: { state.stop(CancellationError()) })
+    }
+
+    private func execute(_ arguments: [String], at directory: URL, input: URL?, stdout: URL?, environment: [String: String], label: String, limit: Int, timeout: TimeInterval, state: CommandState, network: GitNetworkOperation?) throws -> CommandResult {
+        if let failure = state.failure() { throw failure }
+        try network?.checkCancellation()
+        let process = try ChildProcess(executable: executable, arguments: arguments, environment: environment, directory: directory, input: input, stdout: stdout, label: label)
         defer { process.finish() }
         let start = ProcessInfo.processInfo.systemUptime
         var stoppedAt: TimeInterval?, exitedAt: TimeInterval?, code: Int32?
@@ -75,8 +86,9 @@ public struct CommandRunner: Sendable {
                 state.stop(GitError.message("Git 连续 \(Int(network.idleTimeout)) 秒没有输出，已停止。请检查连接并确认远端状态后重试。"))
             }
             if now - start >= timeout {
-                let message = network == nil ? "Git 操作超过 \(Int(timeout)) 秒，已停止。请刷新确认仓库状态后重试。" : "Git 网络操作总时长超过 \(Int(timeout)) 秒，已停止。请确认远端状态后重试。"
-                state.stop(GitError.message(message))
+                let activity = network == nil ? "操作" : "网络操作总时长"
+                let recovery = label != "Git" ? "原提交草稿已保留。" : (network == nil ? "请刷新确认仓库状态后重试。" : "请确认远端状态后重试。")
+                state.stop(GitError.message("\(label) \(activity)超过 \(Int(timeout)) 秒，已停止。" + recovery))
             }
             do {
                 for stream in 0...1 {
@@ -102,7 +114,8 @@ public struct CommandRunner: Sendable {
             }
             if code != nil, exitedAt == nil { exitedAt = now }
             if let exitedAt, process.hasOpenPipes, now - exitedAt >= 0.5 {
-                state.stop(GitError.message("Git 已结束，但子进程未关闭输出；已停止，请刷新确认仓库状态。"))
+                let recovery = label == "Git" ? "请刷新确认仓库状态。" : "原提交草稿已保留。"
+                state.stop(GitError.message("\(label) 已结束，但子进程未关闭输出，已停止。" + recovery))
             }
             if state.failure() != nil {
                 if stoppedAt == nil { stoppedAt = now; process.signalGroup(SIGTERM) }
