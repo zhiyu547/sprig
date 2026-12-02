@@ -40,13 +40,20 @@ final class AICLITests: XCTestCase {
         XCTAssertNoThrow(try configuration.validate())
     }
 
+    func testCodexDoesNotSuggestModelsWithoutKnowingAccountAvailability() {
+        XCTAssertTrue(AICLIProvider.codex.suggestedModels.isEmpty)
+    }
+
     func testEachCLIConsumesStdinAndReturnsOnlyFinalTextAndUsage() async throws {
+        let codexResponse = """
+        {"type":"item.completed","item":{"type":"reasoning","text":"private thoughts"}}
+        {"type":"item.completed","item":{"type":"agent_message","text":"feat: add a filter"}}
+        {"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":4,"output_tokens":9}}
+        """
+        let codexUsage = AIUsage(inputTokens: 100, cachedTokens: 4, outputTokens: 9)
         let fixtures: [(AICLIProvider, String, String, AIUsage)] = [
-            (.codex, "gpt-5.4", """
-            {"type":"item.completed","item":{"type":"reasoning","text":"private thoughts"}}
-            {"type":"item.completed","item":{"type":"agent_message","text":"feat: add a filter"}}
-            {"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":4,"output_tokens":9}}
-            """, AIUsage(inputTokens: 100, cachedTokens: 4, outputTokens: 9)),
+            (.codex, "gpt-5.4", codexResponse, codexUsage),
+            (.codex, "", codexResponse, codexUsage),
             (.claude, "sonnet", """
             {"type":"result","subtype":"success","is_error":false,"result":"feat: add a filter","usage":{"input_tokens":94,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":9}}
             """, AIUsage(inputTokens: 100, cachedTokens: 4, outputTokens: 9)),
@@ -68,12 +75,15 @@ final class AICLITests: XCTestCase {
             case .gemini:
                 verification = #"test_arg '--admin-policy'; /usr/bin/grep -q '"thinkingLevel":"LOW"' .gemini/settings.json"#
             }
+            let modelCheck = model.isEmpty
+                ? #"! printf '%s\n' "$saved_args" | /usr/bin/grep -q '^--model='"#
+                : "test_arg '--model=\(model)'"
             let script = """
             #!/bin/sh
             set -eu
             test_arg() { printf '%s\\n' "$saved_args" | /usr/bin/grep -Fxq -- "$1"; }
             saved_args=$(printf '%s\\n' "$@")
-            test_arg '--model=\(model)'
+            \(modelCheck)
             \(verification)
             /usr/bin/perl -e 'exit(-f STDOUT ? 0 : 1)'
             [ ! -d .git ]

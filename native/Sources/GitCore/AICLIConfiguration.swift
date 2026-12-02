@@ -16,7 +16,7 @@ public enum AICLIProvider: String, Codable, CaseIterable, Identifiable, Sendable
     }
     public var suggestedModels: [String] {
         switch self {
-        case .codex: return ["gpt-5.4", "gpt-5.3-codex"]
+        case .codex: return []
         case .claude: return ["haiku", "sonnet", "opus"]
         case .gemini: return ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-2.5-flash"]
         }

@@ -233,10 +233,15 @@ struct AIProfileEditor: View {
             Text(path.isEmpty ? "尚未检测到 \(cli.provider.title)" : "路径不存在或文件不可运行").font(.caption).foregroundStyle(.orange)
         }
         HStack {
+            let suggestedModels = cli.provider.suggestedModels
             TextField("模型 ID", text: $profile.model, prompt: Text("留空使用默认模型"))
-            Menu("选择模型") {
-                Button("CLI 默认") { profile.model = "" }
-                ForEach(cli.provider.suggestedModels, id: \.self) { model in Button(model) { profile.model = model } }
+            if suggestedModels.isEmpty {
+                Button("CLI 默认") { profile.model = "" }.disabled(profile.model.isEmpty)
+            } else {
+                Menu("选择模型") {
+                    Button("CLI 默认") { profile.model = "" }
+                    ForEach(suggestedModels, id: \.self) { model in Button(model) { profile.model = model } }
+                }
             }
         }.onChange(of: profile.model) { _ in
             if let updated = profile.cliConfiguration, !updated.availableEfforts.contains(updated.effort) { profile.cliEffort = nil }
@@ -382,8 +387,14 @@ struct AIConfirmSheet: View {
                     ForEach(profiles) { item in Text(item.name).tag(Optional(item.id)) }
                 }
                 if let cli, let cliResolution {
-                    Text("\(cli.provider.title) · 模型 \(cli.model.isEmpty ? "CLI 默认" : cli.model) · 思考强度 \(cli.effort.title)")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Text("\(cli.provider.title) · 模型 \(cli.model.isEmpty ? "CLI 默认" : cli.model) · 思考强度 \(cli.effort.title)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if cli.provider == .codex && !cli.model.isEmpty {
+                            Button("设为 CLI 默认") { settings.useDefaultCodexModel(profile.id) }
+                                .controlSize(.small)
+                        }
+                    }
                     switch cliResolution {
                     case .success(let executable):
                         Text(executable.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)

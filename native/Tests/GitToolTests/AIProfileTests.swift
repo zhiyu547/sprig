@@ -6,6 +6,26 @@ import XCTest
 import GitCore
 
 final class AIProfileTests: XCTestCase {
+    @MainActor func testSavedCodexProfileCanSwitchToDefaultWithoutChangingOtherSettings() async throws {
+        let suite = "Sprig.CodexDefaultModel.\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(preferences: preferences)
+        let codex = AIProfile(name: "Work Codex", model: "gpt-5.4", cliProvider: .codex,
+                              cliPath: "~/tools/codex", cliEffort: .low)
+        try await settings.saveAIProfile(codex)
+        let reopened = AppSettings(preferences: preferences)
+        XCTAssertEqual(reopened.ai.selectedProfile?.model, "gpt-5.4")
+
+        reopened.useDefaultCodexModel(codex.id)
+
+        let updated = try XCTUnwrap(AppSettings(preferences: preferences).ai.selectedProfile)
+        XCTAssertEqual(updated.id, codex.id)
+        XCTAssertEqual(updated.model, "")
+        XCTAssertEqual(updated.cliPath, codex.cliPath)
+        XCTAssertEqual(updated.cliEffort, codex.cliEffort)
+    }
+
     @MainActor func testCLIProfilePersistsAlongsideHTTPProfile() async throws {
         let suite = "Sprig.AICLIProfiles.\(UUID())"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -102,6 +102,11 @@ struct AIProfiles: Codable {
         ai.selectedID = id
         saveAI()
     }
+    func useDefaultCodexModel(_ id: UUID) {
+        guard let index = ai.profiles.firstIndex(where: { $0.id == id && $0.cliProvider == .codex }) else { return }
+        ai.profiles[index].model = ""
+        saveAI()
+    }
     func saveAIProfile(_ draft: AIProfile, key: String? = nil) async throws {
         var profile = draft
         profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
