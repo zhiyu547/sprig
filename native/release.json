@@ -1,6 +1,6 @@
 {
-  "version": "0.5.6",
-  "build": "20",
+  "version": "0.5.7",
+  "build": "21",
   "minimumSystemVersion": "13.0",
   "bundleIdentifier": "cn.gittool.native",
   "repository": "zhiyu547/sprig",
